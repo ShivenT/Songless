@@ -256,7 +256,7 @@ export default function Game() {
             )}
 
             <div className="search-row">
-              <SearchBox disabled={!round || checking} onPick={submit} />
+              <SearchBox answerId={round?.id} disabled={!round || checking} onPick={submit} />
               <button className="skip-btn" disabled={!round || checking} onClick={() => addGuess({ kind: "skip" })}>
                 {guesses.length === MAX_GUESSES - 1 ? "Give up" : "Skip"}
               </button>
@@ -340,7 +340,7 @@ function SnippetBar({ unlockedIdx, position }: { unlockedIdx: number; position: 
 }
 
 /* ---------------- search ---------------- */
-function SearchBox({ disabled, onPick }: { disabled: boolean; onPick: (t: Track) => void }) {
+function SearchBox({ answerId, disabled, onPick }: { answerId?: number; disabled: boolean; onPick: (t: Track) => void }) {
   const [q, setQ] = useState("");
   const [results, setResults] = useState<Track[]>([]);
   const [open, setOpen] = useState(false);
@@ -356,12 +356,12 @@ function SearchBox({ disabled, onPick }: { disabled: boolean; onPick: (t: Track)
     const id = ++reqRef.current;
     const t = setTimeout(async () => {
       try {
-        const r = await fetch(`/api/search?q=${encodeURIComponent(term)}`).then((r) => r.json());
+        const r = await fetch(`/api/search?q=${encodeURIComponent(term)}${answerId ? `&a=${answerId}` : ""}`).then((r) => r.json());
         if (id === reqRef.current) { setResults(r.results ?? []); setHl(0); }
       } catch {} finally { if (id === reqRef.current) setLoading(false); }
     }, 220);
     return () => clearTimeout(t);
-  }, [q]);
+  }, [q, answerId]);
 
   useEffect(() => {
     const onDoc = (e: MouseEvent) => { if (!boxRef.current?.contains(e.target as Node)) setOpen(false); };

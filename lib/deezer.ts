@@ -48,7 +48,7 @@ async function dz<T>(path: string, revalidate: number | false): Promise<T> {
   return json as T;
 }
 
-export async function searchTracks(q: string, limit = 8): Promise<Track[]> {
+export async function searchTracks(q: string, limit = 8, answerId?: number): Promise<Track[]> {
   const clean = q.replace(/"/g, " ").trim();
   // Two searches in parallel: a general one, plus one restricted to song titles.
   const [general, byTitle] = await Promise.all([
@@ -59,11 +59,11 @@ export async function searchTracks(q: string, limit = 8): Promise<Track[]> {
   // Deezer also matches lyrics; this filter stops lyric searches from finding the answer.
   const words = clean.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     .split(/\s+/).map((w) => w.replace(/[^a-z0-9]/g, "")).filter(Boolean);
-  const matches = (t: DzTrack) => {
-    const hay = [t.title, t.artist.name, ...(t.contributors ?? []).map((c) => c.name)].join(" ")
-      .toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+  const matchesText = (parts: string[]) => {
+    const hay = parts.join(" ").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
     return words.every((w) => hay.includes(w));
   };
+  const matches = (t: DzTrack) => matchesText([t.title, t.artist.name, ...(t.contributors ?? []).map((c) => c.name)]);
   const seen = new Set<string>();
   const out: Track[] = [];
   for (const t of [...(general.data ?? []), ...(byTitle.data ?? [])]) {
@@ -73,6 +73,22 @@ export async function searchTracks(q: string, limit = 8): Promise<Track[]> {
     seen.add(key);
     out.push(toTrack(t));
     if (out.length >= limit) break;
+  }
+
+  // If what you typed matches the answer's artist (or title), the answer is always in the list,
+  // even when Deezer ranks it below the cut-off. Its position varies so it doesn't give itself away.
+  if (answerId) {
+    const ans = await getTrack(answerId).catch(() => null);
+    if (ans && matchesText([ans.title, ...ans.artists])) {
+      const key = norm(ans.title) + "|" + norm(ans.artist);
+      const already = out.some((t) => t.id === ans.id || norm(t.title) + "|" + norm(t.artist) === key);
+      if (!already) {
+        if (out.length >= limit) out.pop();
+        let h = 0;
+        for (const c of clean.toLowerCase() + ans.id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+        out.splice(h % (out.length + 1), 0, ans);
+      }
+    }
   }
   return out;
 }
