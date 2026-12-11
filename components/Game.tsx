@@ -11,7 +11,8 @@ type Mode = "daily" | "unlimited";
 type GuessKind = "skip" | "wrong" | "artist" | "correct";
 type Guess = { kind: GuessKind; title?: string; artist?: string };
 type Status = "playing" | "won" | "lost";
-type Round = { id: number; day?: number; index?: number };
+type Round = { id: number; day?: number; index?: number; genre: Genre; mode: Mode };
+type Saved = { id: number; round?: Round; guesses: Guess[]; status: Status };
 type Track = { id: number; title: string; artist: string; cover: string; coverSmall: string };
 
 // Pixel widths measured from the original bar (704 px wide, 2 px gaps): keeps the same look.
@@ -28,6 +29,8 @@ const ls = {
 const dailyKey = (g: Genre, day: number) => `sl:daily:${g}:${day}`;
 const statsKey = (g: Genre) => `sl:stats:${g}`;
 const ustatsKey = (g: Genre) => `sl:ustats:${g}`;
+const unlimitedKey = (g: Genre) => `sl:unlimited:${g}`;
+const saveKey = (r: Round) => (r.mode === "daily" ? dailyKey(r.genre, r.day!) : unlimitedKey(r.genre));
 
 export default function Game() {
   const [mode, setMode] = useState<Mode>("daily");
@@ -37,7 +40,6 @@ export default function Game() {
   const [guesses, setGuesses] = useState<Guess[]>([]);
   const [status, setStatus] = useState<Status>("playing");
   const [answer, setAnswer] = useState<Track | null>(null);
-  const [seen, setSeen] = useState<Record<string, number[]>>({});
   const [modal, setModal] = useState<"help" | "stats" | null>(null);
   const [drawer, setDrawer] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -59,32 +61,50 @@ export default function Game() {
   useEffect(() => { if (hydrated) ls.set("sl:prefs", { mode, genre }); }, [mode, genre, hydrated]);
 
   // ----- load a round -----
-  const loadRound = useCallback(async (m: Mode, g: Genre, seenIdx: number[] = []) => {
+  // Every category and mode has its own save slot in localStorage, so switching tabs
+  // or closing the browser never loses a round in progress.
+  const reqRef = useRef(0);
+  const loadRound = useCallback(async (m: Mode, g: Genre, opts: { fresh?: boolean } = {}) => {
+    const req = ++reqRef.current;
     setRound(null); setRoundError(false); setGuesses([]); setStatus("playing"); setAnswer(null);
+
+    // Unlimited: resume the last round for this category unless asked for a new song.
+    if (m === "unlimited" && !opts.fresh) {
+      const saved = ls.get<Saved | null>(unlimitedKey(g), null);
+      if (saved?.round) {
+        setGuesses(saved.guesses); setStatus(saved.status); setRound(saved.round);
+        return;
+      }
+    }
     try {
+      const seenIdx = ls.get<Record<string, number[]>>("sl:seen", {})[g] ?? [];
       const qs = m === "daily" ? `mode=daily` : `mode=unlimited&seen=${seenIdx.join(",")}`;
       const res = await fetch(`/api/round?genre=${g}&${qs}`);
       if (!res.ok) throw new Error();
-      const r: Round = await res.json();
+      const r: Round = { ...(await res.json()), genre: g, mode: m };
+      if (req !== reqRef.current) return; // user already switched to another tab
       if (m === "daily" && r.day) {
-        const saved = ls.get<{ id: number; guesses: Guess[]; status: Status } | null>(dailyKey(g, r.day), null);
+        const saved = ls.get<Saved | null>(dailyKey(g, r.day), null);
         if (saved && saved.id === r.id) { setGuesses(saved.guesses); setStatus(saved.status); }
       }
       if (m === "unlimited" && r.index !== undefined) {
-        setSeen((s) => ({ ...s, [g]: [...(s[g] ?? []), r.index!].slice(-40) }));
+        const all = ls.get<Record<string, number[]>>("sl:seen", {});
+        all[g] = [...(all[g] ?? []), r.index].slice(-40);
+        ls.set("sl:seen", all);
       }
       setRound(r);
     } catch {
-      setRoundError(true);
+      if (req === reqRef.current) setRoundError(true);
     }
   }, []);
 
-  useEffect(() => { if (hydrated) loadRound(mode, genre, seen[genre]); /* eslint-disable-next-line */ }, [mode, genre, hydrated, loadRound]);
+  useEffect(() => { if (hydrated) loadRound(mode, genre); }, [mode, genre, hydrated, loadRound]);
 
-  // ----- persist daily progress -----
+  // ----- save progress (keyed by the round itself, never by the tab currently selected) -----
   useEffect(() => {
-    if (mode === "daily" && round?.day) ls.set(dailyKey(genre, round.day), { id: round.id, guesses, status });
-  }, [guesses, status, mode, genre, round]);
+    if (!round || (round.mode === "daily" && !round.day)) return;
+    ls.set(saveKey(round), { id: round.id, round, guesses, status } satisfies Saved);
+  }, [guesses, status, round]);
 
   // ----- reveal the answer once the round ends -----
   useEffect(() => {
@@ -96,7 +116,9 @@ export default function Game() {
 
   const finish = (final: Status, all: Guess[]) => {
     setStatus(final);
-    if (mode === "daily" && round?.day) {
+    if (!round) return;
+    const genre = round.genre;
+    if (round.mode === "daily" && round.day) {
       const st = ls.get<Stats>(statsKey(genre), emptyStats());
       if (st.lastDay === round.day) return; // already counted
       st.played += 1;
@@ -211,7 +233,7 @@ export default function Game() {
         {roundError ? (
           <div className="error">
             Couldn&apos;t load a song.
-            <div><button className="btn" onClick={() => loadRound(mode, genre, seen[genre])}>Try again</button></div>
+            <div><button className="btn" onClick={() => loadRound(mode, genre)}>Try again</button></div>
           </div>
         ) : status === "playing" ? (
           <>
@@ -248,7 +270,7 @@ export default function Game() {
             player={player}
             mode={mode}
             onShare={share}
-            onNext={() => loadRound(mode, genre, seen[genre])}
+            onNext={() => loadRound(mode, genre, { fresh: true })}
             onUnlimited={() => switchMode("unlimited")}
           />
         )}
