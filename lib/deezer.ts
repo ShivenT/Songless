@@ -49,14 +49,25 @@ async function dz<T>(path: string, revalidate: number | false): Promise<T> {
 }
 
 export async function searchTracks(q: string, limit = 8): Promise<Track[]> {
-  const data = await dz<{ data: DzTrack[] }>(
-    `/search/track?q=${encodeURIComponent(q)}&limit=${limit * 2}`,
-    3600,
-  );
+  const clean = q.replace(/"/g, " ").trim();
+  // Two searches in parallel: a general one, plus one restricted to song titles.
+  const [general, byTitle] = await Promise.all([
+    dz<{ data: DzTrack[] }>(`/search/track?q=${encodeURIComponent(clean)}&limit=25`, 3600).catch(() => ({ data: [] as DzTrack[] })),
+    dz<{ data: DzTrack[] }>(`/search/track?q=${encodeURIComponent(`track:"${clean}"`)}&limit=15`, 3600).catch(() => ({ data: [] as DzTrack[] })),
+  ]);
+  // Only keep songs where every word typed appears in the title or artist name.
+  // Deezer also matches lyrics; this filter stops lyric searches from finding the answer.
+  const words = clean.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .split(/\s+/).map((w) => w.replace(/[^a-z0-9]/g, "")).filter(Boolean);
+  const matches = (t: DzTrack) => {
+    const hay = [t.title, t.artist.name, ...(t.contributors ?? []).map((c) => c.name)].join(" ")
+      .toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+    return words.every((w) => hay.includes(w));
+  };
   const seen = new Set<string>();
   const out: Track[] = [];
-  for (const t of data.data ?? []) {
-    if (!t.preview) continue;
+  for (const t of [...(general.data ?? []), ...(byTitle.data ?? [])]) {
+    if (!t.preview || !matches(t)) continue;
     const key = norm(t.title) + "|" + norm(t.artist.name);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -64,6 +75,24 @@ export async function searchTracks(q: string, limit = 8): Promise<Track[]> {
     if (out.length >= limit) break;
   }
   return out;
+}
+
+const HOLIDAY = /christmas|xmas|santa|jingle|sleigh|mistletoe|reindeer|holiday|navidad|noel|snowman|winter wonderland|let it snow|feliz/i;
+
+/** Current Deezer chart for a genre (cached 6 h), minus holiday songs. */
+export async function chartTrackIds(chartIds: number[]): Promise<number[]> {
+  const lists = await Promise.all(
+    chartIds.map((id) =>
+      dz<{ data: DzTrack[] }>(`/chart/${id}/tracks?limit=100`, 21600).catch(() => ({ data: [] as DzTrack[] })),
+    ),
+  );
+  const ids = new Set<number>();
+  for (const l of lists) {
+    for (const t of l.data ?? []) {
+      if (t.preview && !HOLIDAY.test(t.title) && !HOLIDAY.test(t.album?.title ?? "")) ids.add(t.id);
+    }
+  }
+  return [...ids];
 }
 
 /** Full track info (cached a day). Preview URL is excluded; it is signed and expires. */
@@ -81,32 +110,38 @@ export async function getPreviewUrl(id: number): Promise<string> {
 /** Resolve a pool entry like "Artist — Title" to a Deezer track id. */
 export async function resolveEntry(entry: string): Promise<number | null> {
   const [artist, title] = entry.split(" — ").map((s) => s.trim());
-  const queries = [`artist:"${artist}" track:"${title}"`, `${artist} ${title}`];
+  const plain = `${artist} ${title}`.replace(/[^\p{L}\p{N}\s'&$]/gu, " ");
+  const queries = [`artist:"${artist}" track:"${title}"`, plain];
+  const a = norm(artist);
+  const ti = norm(title);
+  const loose: DzTrack[] = [];
   for (const q of queries) {
     const data = await dz<{ data: DzTrack[] }>(
       `/search/track?q=${encodeURIComponent(q)}&limit=15`,
       604800,
     );
     const cands = (data.data ?? []).filter((t) => t.preview);
-    const a = norm(artist);
-    const ti = norm(title);
+    loose.push(...cands);
     const best =
       cands.find((t) => norm(t.artist.name) === a && norm(t.title) === ti) ??
-      cands.find((t) => norm(t.artist.name).includes(a) && norm(t.title).startsWith(ti)) ??
-      cands.find((t) => norm(t.artist.name).includes(a));
+      cands.find((t) => norm(t.artist.name).includes(a) && norm(t.title).startsWith(ti));
     if (best) return best.id;
   }
-  return null;
+  // Last resort: any song by the same artist, so the daily still works.
+  return loose.find((t) => norm(t.artist.name).includes(a))?.id ?? null;
 }
 
-/** Normalise a title/artist for comparison: drops feat., remaster tags, brackets, punctuation. */
+/**
+ * Normalise a title/artist for comparison. Drops anything in brackets, " - Remastered"-style
+ * suffixes and "feat." credits, so "Prayer in C (Robin Schulz Radio Edit)" equals "Prayer in C".
+ */
 export function norm(s: string): string {
   return s
     .toLowerCase()
     .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
-    .replace(/\s*[\(\[][^\)\]]*(feat|ft\.|with|remaster|version|edit|mix|live|from|explicit|clean|bonus)[^\)\]]*[\)\]]/g, "")
-    .replace(/\s+-\s+.*(remaster|version|edit|mix|live|mono|stereo).*$/g, "")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s*[\(\[][^\)\]]*[\)\]]/g, "")
+    .replace(/\s+-\s+.*$/g, "")
     .replace(/\s+(feat|ft)\.?\s.*$/g, "")
     .replace(/&/g, "and")
     .replace(/[^a-z0-9]+/g, "")

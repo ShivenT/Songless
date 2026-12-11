@@ -11,7 +11,7 @@ type Mode = "daily" | "unlimited";
 type GuessKind = "skip" | "wrong" | "artist" | "correct";
 type Guess = { kind: GuessKind; title?: string; artist?: string };
 type Status = "playing" | "won" | "lost";
-type Round = { id: number; day?: number; index?: number; genre: Genre; mode: Mode };
+type Round = { id: number; day?: number; key?: string; genre: Genre; mode: Mode };
 type Saved = { id: number; round?: Round; guesses: Guess[]; status: Status };
 type Track = { id: number; title: string; artist: string; cover: string; coverSmall: string };
 
@@ -77,7 +77,7 @@ export default function Game() {
       }
     }
     try {
-      const seenIdx = ls.get<Record<string, number[]>>("sl:seen", {})[g] ?? [];
+      const seenIdx = ls.get<Record<string, string[]>>("sl:seen2", {})[g] ?? [];
       const qs = m === "daily" ? `mode=daily` : `mode=unlimited&seen=${seenIdx.join(",")}`;
       const res = await fetch(`/api/round?genre=${g}&${qs}`);
       if (!res.ok) throw new Error();
@@ -87,10 +87,10 @@ export default function Game() {
         const saved = ls.get<Saved | null>(dailyKey(g, r.day), null);
         if (saved && saved.id === r.id) { setGuesses(saved.guesses); setStatus(saved.status); }
       }
-      if (m === "unlimited" && r.index !== undefined) {
-        const all = ls.get<Record<string, number[]>>("sl:seen", {});
-        all[g] = [...(all[g] ?? []), r.index].slice(-40);
-        ls.set("sl:seen", all);
+      if (m === "unlimited" && r.key) {
+        const all = ls.get<Record<string, string[]>>("sl:seen2", {});
+        all[g] = [...(all[g] ?? []), r.key, `c${r.id}`].slice(-120);
+        ls.set("sl:seen2", all);
       }
       setRound(r);
     } catch {
